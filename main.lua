@@ -9,6 +9,8 @@
                 status readout, Stop, Server Hop
       Farm      Auto Farm Nearest, Auto Farm Chest, Auto Equip, Bring Mob Range,
                 Teleport Speed, Weapon picker
+      Sea       Auto Leviathan, Auto Open Leviathan Gate, Check Spy Status,
+                Bribe Spy (6,000 fragments)
       Teleport  First / Second / Third Sea, Teleport to Quest Giver
       Settings  Toggle keybind, Unload
 
@@ -21,7 +23,7 @@
 --==============================================================
 -- Version and services
 --==============================================================
-local SCRIPT_VERSION = "2.0.0"
+local SCRIPT_VERSION = "2.1.0"
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -164,6 +166,9 @@ local State = {
     AutoFarm = false,       -- Auto Farm Level: quest -> teleport -> kill -> repeat
     AutoNearest = false,    -- Auto Farm Nearest: kill the closest alive enemy
     AutoChest = false,      -- Auto Farm Chest: collect _ChestTagged chests
+    AutoLevi = false,       -- Auto Leviathan: attack Leviathan segments when spawned
+    AutoOpenGate = false,   -- Auto Leviathan helper: open the Frozen Dimension gate when found
+    SpyLabel = "-",         -- last InfoLeviathan result shown on the Sea tab
     BringMob = true,        -- magnet: pull same-name mobs to the anchor
     AutoHaki = true,        -- Buso + Ken
     AutoSkills = true,      -- fruit Z/X/C/V or basic Z/X
@@ -191,6 +196,8 @@ local antiIdleConn = nil
 local inputConn = nil
 local lastHaki = 0
 local lastSkill = 0
+local lastGateOpen = 0
+local LEVI_OFFSET = Vector3.new(0, 18, 0)
 local skillIndex = 0
 local SKILL_KEYS_FRUIT = { "Z", "X", "C", "V" }
 local SKILL_KEYS_BASIC = { "Z", "X" }
@@ -246,6 +253,16 @@ end
 local function currentTeam()
     -- Only the Lv 1-9 bracket depends on team; an unchosen team farms Bandits.
     return LocalPlayer.Team and LocalPlayer.Team.Name or "Pirates"
+end
+
+local function formatNumber(n)
+    local s = tostring(math.floor(tonumber(n) or 0))
+    while true do
+        local out
+        s, out = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2")
+        if out == 0 then break end
+    end
+    return s
 end
 
 --==============================================================
@@ -548,6 +565,94 @@ local function chestStep()
     moveCFrame(CFrame.new(pos))
 end
 
+local function leviathanHealth(model)
+    local health = model:FindFirstChild("Health")
+    if health and tonumber(health.Value) then
+        return tonumber(health.Value)
+    end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum then return hum.Health end
+    return 1 -- no health object exposed: treat as alive while the model exists
+end
+
+local function leviathanPart(model)
+    local segment = model:FindFirstChild("Leviathan Segment")
+    if segment and segment:IsA("BasePart") then return segment end
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if hrp then return hrp end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and string.find(d.Name, "Segment", 1, true) then
+            return d
+        end
+    end
+    return nil
+end
+
+local function findLeviathan()
+    local containers = {}
+    local seaBeasts = workspace:FindFirstChild("SeaBeasts")
+    if seaBeasts then table.insert(containers, seaBeasts) end
+    local enemies = workspace:FindFirstChild("Enemies")
+    if enemies then table.insert(containers, enemies) end
+    for _, container in ipairs(containers) do
+        for _, model in ipairs(container:GetChildren()) do
+            if model.Parent and string.find(model.Name, "Leviathan", 1, true) then
+                if not string.find(model.Name, "Heart", 1, true) then
+                    local health = leviathanHealth(model)
+                    local part = leviathanPart(model)
+                    if part and health > 0 then
+                        return model, part, health
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function leviathanStep()
+    local root = getRoot()
+    if not root then
+        State.Status = "Waiting for character..."
+        return
+    end
+    State.QuestLabel = "-"
+    State.Anchor = nil
+    State.TargetMon = nil
+    local model, part, health = findLeviathan()
+    if model then
+        State.TargetLabel = "Leviathan"
+        State.Status = ("Leviathan: attacking (HP %s)"):format(formatNumber(health))
+        equipSelected()
+        ensureHaki()
+        moveCFrame(CFrame.new(part.Position + LEVI_OFFSET))
+        if State.AutoAttack then attackClick() end
+        if State.AutoSkills then useSkills() end
+        return
+    end
+    State.TargetLabel = "-"
+    if State.AutoOpenGate then
+        local map = workspace:FindFirstChild("Map")
+        local gate = map and map:FindFirstChild("LeviathanGate")
+        if gate and gate.CFrame then
+            State.Status = "Leviathan: opening Frozen Dimension gate"
+            local gateCF = gate.CFrame
+            if (gateCF.Position - root.Position).Magnitude <= 20 then
+                cancelTween()
+                if tick() - lastGateOpen >= 2 then
+                    lastGateOpen = tick()
+                    pcall(function() CommF:InvokeServer("OpenLeviathanGate") end)
+                end
+            else
+                moveCFrame(gateCF)
+            end
+            return
+        end
+    end
+    State.Status = "Leviathan: waiting for spawn"
+    task.wait(0.4)
+end
+
 local function magnetStep()
     local anchor = State.Anchor
     if not anchor or not State.BringMob then return end
@@ -604,6 +709,7 @@ local function stopAll()
     State.AutoFarm = false
     State.AutoNearest = false
     State.AutoChest = false
+    State.AutoLevi = false
     State.Anchor = nil
     State.TargetMon = nil
     State.Status = "Stopped"
@@ -669,19 +775,29 @@ local function serverHop()
     end)
 end
 
+local function queryLeviathanSpy(mode)
+    local pending = (mode == "2") and "Bribing Leviathan spy (6,000 fragments)..." or "Checking Leviathan spy..."
+    State.Status = pending
+    task.spawn(function()
+        local ok, res = pcall(function()
+            return CommF:InvokeServer("InfoLeviathan", mode)
+        end)
+        if ok then
+            local text = tostring(res or "")
+            if text == "" then
+                text = (mode == "2") and "bribe sent" or "no data"
+            end
+            State.SpyLabel = text
+            State.Status = "Leviathan spy status: " .. text
+        else
+            State.Status = "Leviathan spy request failed: " .. tostring(res)
+        end
+    end)
+end
+
 --==============================================================
 -- GUI
 --==============================================================
-local function formatNumber(n)
-    local s = tostring(math.floor(tonumber(n) or 0))
-    while true do
-        local out
-        s, out = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2")
-        if out == 0 then break end
-    end
-    return s
-end
-
 local THEME = {
     bg = Color3.fromRGB(15, 16, 22),
     panel = Color3.fromRGB(23, 25, 35),
@@ -811,7 +927,7 @@ local function buildGui()
     content.Size = UDim2.new(1, 0, 0, BODY_H)
     content.Parent = main
 
-    local TABS = { "Main", "Farm", "Teleport", "Settings" }
+    local TABS = { "Main", "Farm", "Sea", "Teleport", "Settings" }
     local pages = {}
     local tabButtons = {}
 
@@ -832,8 +948,8 @@ local function buildGui()
         btn.BackgroundColor3 = THEME.panel
         btn.BorderSizePixel = 0
         btn.AutoButtonColor = false
-        btn.Position = UDim2.fromOffset(12 + (index - 1) * 100, 4)
-        btn.Size = UDim2.fromOffset(94, 28)
+        btn.Position = UDim2.fromOffset(12 + (index - 1) * 80, 4)
+        btn.Size = UDim2.fromOffset(76, 28)
         btn.Font = Enum.Font.GothamBold
         btn.TextSize = 12
         btn.TextColor3 = THEME.muted
@@ -938,6 +1054,8 @@ local function buildGui()
                 if newValue then
                     State.AutoFarm = true
                     State.AutoNearest = false
+                    State.AutoChest = false
+                    State.AutoLevi = false
                     State.Status = "Starting..."
                 else
                     stopFarm()
@@ -946,6 +1064,8 @@ local function buildGui()
                 if newValue then
                     State.AutoNearest = true
                     State.AutoFarm = false
+                    State.AutoChest = false
+                    State.AutoLevi = false
                     State.Anchor = nil
                     State.Status = "Nearest: starting..."
                 else
@@ -955,8 +1075,29 @@ local function buildGui()
                     State.Status = "Stopped"
                 end
             elseif key == "AutoChest" then
-                State.AutoChest = newValue
-                State.Status = newValue and "Chest: starting..." or "Stopped"
+                if newValue then
+                    State.AutoChest = true
+                    State.AutoFarm = false
+                    State.AutoNearest = false
+                    State.AutoLevi = false
+                    State.Status = "Chest: starting..."
+                else
+                    State.AutoChest = false
+                    State.Status = "Stopped"
+                end
+            elseif key == "AutoLevi" then
+                if newValue then
+                    State.AutoLevi = true
+                    State.AutoFarm = false
+                    State.AutoNearest = false
+                    State.AutoChest = false
+                    State.Anchor = nil
+                    State.TargetMon = nil
+                    State.Status = "Leviathan: starting..."
+                else
+                    State.AutoLevi = false
+                    State.Status = "Stopped"
+                end
             else
                 State[key] = newValue
             end
@@ -1160,6 +1301,20 @@ local function buildGui()
         return trimmed
     end)
 
+    -- Page: Sea
+    local seaPage = pages["Sea"]
+    y = 6
+    y = addSection(seaPage, y, "Leviathan")
+    y = addToggle(seaPage, y, "Auto Leviathan", "AutoLevi")
+    y = addToggle(seaPage, y, "Auto Open Leviathan Gate", "AutoOpenGate")
+    uiRefs.spy = addStatLine(seaPage, y, "Spy status: -")
+    y += 26
+    addButton(seaPage, 12, y, 194, "Check Spy Status", THEME.blue, function() queryLeviathanSpy("1") end)
+    addButton(seaPage, 218, y, 194, "Bribe Spy (6,000)", THEME.row, function() queryLeviathanSpy("2") end)
+    y += 44
+    local leviHint = addStatLine(seaPage, y, "Third Sea / Frozen Dimension. Heart drop needs the Beast Hunter boat.")
+    leviHint.TextColor3 = THEME.muted
+
     -- Page: Teleport
     local teleportPage = pages["Teleport"]
     y = 6
@@ -1265,6 +1420,7 @@ GENV.BF_AutoGrind_Unload = function()
     State.AutoFarm = false
     State.AutoNearest = false
     State.AutoChest = false
+    State.AutoLevi = false
     State.Anchor = nil
     cancelTween()
     if antiIdleConn then
@@ -1290,6 +1446,9 @@ task.spawn(function()
             if not ok then State.Status = "Error: " .. tostring(err) end
         elseif State.AutoChest then
             local ok, err = pcall(chestStep)
+            if not ok then State.Status = "Error: " .. tostring(err) end
+        elseif State.AutoLevi then
+            local ok, err = pcall(leviathanStep)
             if not ok then State.Status = "Error: " .. tostring(err) end
         end
         task.wait(State.Tick)
@@ -1320,6 +1479,9 @@ task.spawn(function()
             end
             if uiRefs.status then
                 uiRefs.status.Text = "Status: " .. State.Status
+            end
+            if uiRefs.spy then
+                uiRefs.spy.Text = "Spy status: " .. State.SpyLabel
             end
         end)
         if State.AutoFarm and State.AutoHaki then
