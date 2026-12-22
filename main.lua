@@ -9,7 +9,8 @@
                 status readout, Stop, Server Hop
       Farm      Auto Farm Nearest, Auto Farm Chest, Auto Equip, Bring Mob Range,
                 Teleport Speed, Weapon picker
-      Sea       Auto Leviathan, Auto Open Leviathan Gate, Check Spy Status,
+      Sea       Auto Leviathan (multi-part / multi-body kill), Auto Open
+                Leviathan Gate, Auto Collect Heart, Check Spy Status,
                 Bribe Spy (6,000 fragments)
       Teleport  First / Second / Third Sea, Teleport to Quest Giver
       Settings  Toggle keybind, Unload
@@ -23,7 +24,7 @@
 --==============================================================
 -- Version and services
 --==============================================================
-local SCRIPT_VERSION = "2.1.0"
+local SCRIPT_VERSION = "2.2.0"
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -168,6 +169,7 @@ local State = {
     AutoChest = false,      -- Auto Farm Chest: collect _ChestTagged chests
     AutoLevi = false,       -- Auto Leviathan: attack Leviathan segments when spawned
     AutoOpenGate = false,   -- Auto Leviathan helper: open the Frozen Dimension gate when found
+    AutoCollectHeart = false, -- Auto Leviathan helper: move to a dropped Leviathan Heart
     SpyLabel = "-",         -- last InfoLeviathan result shown on the Sea tab
     BringMob = true,        -- magnet: pull same-name mobs to the anchor
     AutoHaki = true,        -- Buso + Ken
@@ -197,6 +199,8 @@ local inputConn = nil
 local lastHaki = 0
 local lastSkill = 0
 local lastGateOpen = 0
+local lastHeartScan = 0
+local cachedHeart = nil
 local LEVI_OFFSET = Vector3.new(0, 18, 0)
 local skillIndex = 0
 local SKILL_KEYS_FRUIT = { "Z", "X", "C", "V" }
@@ -439,6 +443,27 @@ local function useSkills()
     end)
 end
 
+-- Leviathan is large and multi-part: fire every skill key of the held tool in
+-- one step instead of cycling one key per tick. Same 0.35 s global cooldown.
+local function useSkillBurst()
+    if tick() - lastSkill < 0.35 then return end
+    lastSkill = tick()
+    local char = LocalPlayer.Character
+    if not char then return end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    local keys = SKILL_KEYS_BASIC
+    if tool.ToolTip == "Blox Fruit" then
+        keys = SKILL_KEYS_FRUIT
+    end
+    pcall(function()
+        for _, key in ipairs(keys) do
+            VirtualInputManager:SendKeyEvent(true, key, false, game)
+            VirtualInputManager:SendKeyEvent(false, key, false, game)
+        end
+    end)
+end
+
 local function engage(target, mon, anchorPos, statusPrefix)
     local hrp = target.HumanoidRootPart
     local dest = hrp.CFrame * CFrame.new(0, 14, 0) * CFrame.Angles(0, math.rad(180), 0)
@@ -565,6 +590,18 @@ local function chestStep()
     moveCFrame(CFrame.new(pos))
 end
 
+local LEVI_EXCLUDE_WORDS = { "Heart", "Scale", "Gate", "Boat" }
+
+local function isLeviathanName(name)
+    if type(name) ~= "string" then return false end
+    if string.find(string.lower(name), "leviathan", 1, true) == nil then return false end
+    local lower = string.lower(name)
+    for _, word in ipairs(LEVI_EXCLUDE_WORDS) do
+        if string.find(lower, string.lower(word), 1, true) then return false end
+    end
+    return true
+end
+
 local function leviathanHealth(model)
     local health = model:FindFirstChild("Health")
     if health and tonumber(health.Value) then
@@ -575,35 +612,104 @@ local function leviathanHealth(model)
     return 1 -- no health object exposed: treat as alive while the model exists
 end
 
-local function leviathanPart(model)
-    local segment = model:FindFirstChild("Leviathan Segment")
-    if segment and segment:IsA("BasePart") then return segment end
-    local hrp = model:FindFirstChild("HumanoidRootPart")
-    if hrp then return hrp end
+-- Every hittable part of one body: all *Segment* parts, then HumanoidRootPart,
+-- then the first BasePart. A standalone Leviathan part is its own hitbox.
+local function leviathanParts(model)
+    local parts = {}
+    if model:IsA("BasePart") then
+        table.insert(parts, model)
+        return parts
+    end
     for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("BasePart") and string.find(d.Name, "Segment", 1, true) then
-            return d
+        if d:IsA("BasePart") and string.find(string.lower(d.Name), "segment", 1, true) then
+            table.insert(parts, d)
         end
     end
-    return nil
+    if #parts == 0 then
+        local hrp = model:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") then table.insert(parts, hrp) end
+    end
+    if #parts == 0 then
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") then
+                table.insert(parts, d)
+                break
+            end
+        end
+    end
+    return parts
 end
 
-local function findLeviathan()
-    local containers = {}
-    local seaBeasts = workspace:FindFirstChild("SeaBeasts")
-    if seaBeasts then table.insert(containers, seaBeasts) end
-    local enemies = workspace:FindFirstChild("Enemies")
-    if enemies then table.insert(containers, enemies) end
-    for _, container in ipairs(containers) do
-        for _, model in ipairs(container:GetChildren()) do
-            if model.Parent and string.find(model.Name, "Leviathan", 1, true) then
-                if not string.find(model.Name, "Heart", 1, true) then
-                    local health = leviathanHealth(model)
-                    local part = leviathanPart(model)
-                    if part and health > 0 then
-                        return model, part, health
-                    end
-                end
+-- Collect every hittable part of every alive Leviathan body in SeaBeasts,
+-- Enemies and direct workspace models (head, tail, segments). Sorted nearest-first
+-- so the closest part is hit and the next tick moves on as parts die or the body moves.
+local function collectLeviathanTargets(fromPos)
+    local targets = {}
+    local seen = {}
+    local function consider(inst)
+        if not inst or seen[inst] then return end
+        seen[inst] = true
+        if not inst.Parent or not isLeviathanName(inst.Name) then return end
+        local health, parts
+        if inst:IsA("BasePart") then
+            health = 1
+            parts = { inst }
+        else
+            health = leviathanHealth(inst)
+            parts = leviathanParts(inst)
+        end
+        if health <= 0 then return end
+        for _, part in ipairs(parts) do
+            table.insert(targets, {
+                model = inst,
+                part = part,
+                health = health,
+                dist = (part.Position - fromPos).Magnitude,
+            })
+        end
+    end
+
+    local function scanContainer(container, depth)
+        if not container or depth > 4 then return end
+        local ok, children = pcall(function() return container:GetChildren() end)
+        if not ok or not children then return end
+        for _, child in ipairs(children) do
+            if child:IsA("Folder") then
+                scanContainer(child, depth + 1)
+            else
+                consider(child)
+            end
+        end
+    end
+
+    for _, containerName in ipairs({ "SeaBeasts", "Enemies" }) do
+        scanContainer(workspace:FindFirstChild(containerName), 0)
+    end
+
+    local okWs, wsChildren = pcall(function() return workspace:GetChildren() end)
+    if okWs and wsChildren then
+        for _, child in ipairs(wsChildren) do
+            if child:IsA("Model") or child:IsA("BasePart") then consider(child) end
+        end
+    end
+
+    table.sort(targets, function(a, b)
+        if a.dist == b.dist then
+            return a.health < b.health
+        end
+        return a.dist < b.dist
+    end)
+    return targets
+end
+
+local function findLeviathanHeart()
+    local ok, descendants = pcall(function() return workspace:GetDescendants() end)
+    if not ok or not descendants then return nil end
+    for _, d in ipairs(descendants) do
+        if d.Parent and d:IsA("BasePart") then
+            local name = string.lower(d.Name)
+            if string.find(name, "leviathan", 1, true) and string.find(name, "heart", 1, true) then
+                return d
             end
         end
     end
@@ -619,18 +725,42 @@ local function leviathanStep()
     State.QuestLabel = "-"
     State.Anchor = nil
     State.TargetMon = nil
-    local model, part, health = findLeviathan()
-    if model then
+    local strikes = collectLeviathanTargets(root.Position)
+    local best = strikes[1]
+    if best then
+        local bodies = {}
+        local totalHp = 0
+        for _, strike in ipairs(strikes) do
+            if not bodies[strike.model] then
+                bodies[strike.model] = true
+                totalHp += strike.health
+            end
+        end
+        local bodyCount = 0
+        for _ in pairs(bodies) do bodyCount += 1 end
         State.TargetLabel = "Leviathan"
-        State.Status = ("Leviathan: attacking (HP %s)"):format(formatNumber(health))
+        State.Status = ("Leviathan: attacking %d part(s) / %d body(ies) (HP %s)"):format(#strikes, bodyCount, formatNumber(totalHp))
         equipSelected()
         ensureHaki()
-        moveCFrame(CFrame.new(part.Position + LEVI_OFFSET))
+        moveCFrame(CFrame.new(best.part.Position + LEVI_OFFSET))
         if State.AutoAttack then attackClick() end
-        if State.AutoSkills then useSkills() end
+        if State.AutoSkills then useSkillBurst() end
         return
     end
     State.TargetLabel = "-"
+    if State.AutoCollectHeart then
+        if tick() - lastHeartScan >= 1 then
+            lastHeartScan = tick()
+            cachedHeart = findLeviathanHeart()
+        end
+        local heart = cachedHeart
+        if heart and heart.Parent then
+            State.TargetLabel = "Leviathan Heart"
+            State.Status = "Leviathan: moving to the Leviathan Heart"
+            moveCFrame(CFrame.new(heart.Position))
+            return
+        end
+    end
     if State.AutoOpenGate then
         local map = workspace:FindFirstChild("Map")
         local gate = map and map:FindFirstChild("LeviathanGate")
@@ -1307,6 +1437,7 @@ local function buildGui()
     y = addSection(seaPage, y, "Leviathan")
     y = addToggle(seaPage, y, "Auto Leviathan", "AutoLevi")
     y = addToggle(seaPage, y, "Auto Open Leviathan Gate", "AutoOpenGate")
+    y = addToggle(seaPage, y, "Auto Collect Heart", "AutoCollectHeart")
     uiRefs.spy = addStatLine(seaPage, y, "Spy status: -")
     y += 26
     addButton(seaPage, 12, y, 194, "Check Spy Status", THEME.blue, function() queryLeviathanSpy("1") end)
